@@ -2,28 +2,23 @@
 """
 engine/stream.py
 
-Pull a Twitch stream that's embedded on a Cloudflare Worker page —
-with optional headless (no GUI) and background modes.
+Pull a Twitch stream embedded on a Cloudflare Worker page —
+GUI, headless, or background; graceful when offline.
 
-Flow:
-  1. Pick a random User-Agent from ../user_agents.txt
-  2. GET the Worker URL with that UA
-  3. Parse "player.twitch.tv/?channel=<name>" out of the returned HTML
-  4. Resolve the live HLS stream via Streamlink's Twitch plugin
-  5. Hand the stream URL to a player (mpv / vlc / ffplay)
-     — normal: opens a window
-     — --headless: null video/audio, no window, ~0 CPU
-     — --detach: run in the background, survives terminal close
+Exit codes:
+    0   Stream played, offline (not an error), --list/--check/--dry-run OK
+    1   Real error (network failure, missing file, no player, etc.)
+    2   --check mode and stream is offline
 
 Usage:
-    python engine/stream.py                          # normal, GUI
+    python engine/stream.py                          # normal GUI
     python engine/stream.py --headless               # pull, no window
-    python engine/stream.py --headless --detach      # pull, background
+    python engine/stream.py --headless --detach      # background pull
+    python engine/stream.py --check                  # status only, no player
+    python engine/stream.py --wait 60                # poll every 60s until online
     python engine/stream.py --channel sushidog       # skip Worker fetch
-    python engine/stream.py --quality 720p
-    python engine/stream.py --player vlc
     python engine/stream.py --list                   # show qualities
-    python engine/stream.py --dry-run                # print stream URL
+    python engine/stream.py --dry-run                # print stream URL only
 """
 
 from __future__ import annotations
@@ -33,6 +28,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from shutil import which
 from urllib.error import HTTPError, URLError
@@ -46,18 +42,12 @@ except ImportError:
 # ---- Defaults -------------------------------------------------------------
 
 DEFAULT_WORKER = "https://my-twitch-app.qringgreen.workers.dev"
-
-# ../user_agents.txt relative to this file (i.e. <project>/user_agents.txt)
 UA_FILE = Path(__file__).resolve().parent.parent / "user_agents.txt"
-
-# Matches: player.twitch.tv/?channel=sushidog&parent=...
 CHANNEL_RE = re.compile(r"player\.twitch\.tv/\?channel=([A-Za-z0-9_]{1,25})")
 
 # ---- Helpers --------------------------------------------------------------
 
 def load_user_agents(path: Path) -> list[str]:
-    """Read one UA per line. Blanks and '#' comments skipped.
-    'Label: Mozilla/...' style lines are trimmed to the Mozilla part."""
     if not path.exists():
         sys.exit(f"User-agent file not found: {path}")
     agents: list[str] = []
@@ -92,13 +82,16 @@ def extract_channel(html: str) -> str:
 def resolve_streams(channel: str, user_agent: str) -> dict:
     url = f"https://www.twitch.tv/{channel}"
     options = {"http-headers": {"User-Agent": user_agent}}
-    return streamlink.streams(url, options=options)
+    try:
+        return streamlink.streams(url, options=options)
+    except Exception as e:
+        # Don't crash on transient API hiccups — treat as "no streams"
+        print(f"[!] streamlink error: {e}")
+        return {}
 
 def build_player_cmd(player: str, stream_url: str, headless: bool) -> list[str]:
-    """Construct the player command line for GUI or headless mode."""
     if not headless:
         return [player, stream_url]
-
     if player == "mpv":
         return [player, "--vo=null", "--ao=null", "--really-quiet", stream_url]
     if player == "vlc":
@@ -108,34 +101,39 @@ def build_player_cmd(player: str, stream_url: str, headless: bool) -> list[str]:
         return [player, "-nodisp", "-autoexit", "-loglevel", "quiet", stream_url]
     if player == "mplayer":
         return [player, "-novideo", "-nosound", "-quiet", stream_url]
-    # Unknown player: pass URL as-is (may open a window anyway)
     return [player, stream_url]
+
+def pick_quality(streams: dict, wanted: str):
+    if wanted in streams:
+        return streams[wanted]
+    if "best" in streams:
+        print(f"[!] Quality '{wanted}' unavailable, using 'best'")
+        return streams["best"]
+    print(f"[!] Quality '{wanted}' unavailable, using first available")
+    return next(iter(streams.values()))
 
 # ---- Main -----------------------------------------------------------------
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Pull a Twitch embed from a Worker page (GUI or headless)."
+        description="Pull a Twitch embed (GUI / headless / background)."
     )
-    ap.add_argument("--worker", default=DEFAULT_WORKER,
-                    help=f"Cloudflare Worker URL (default: {DEFAULT_WORKER})")
-    ap.add_argument("--channel",
-                    help="Skip the Worker fetch and use this channel directly")
-    ap.add_argument("--quality", default="best",
-                    help="best | worst | 1080p | 720p | 480p | audio_only ...")
-    ap.add_argument("--player", default="mpv",
-                    help="mpv | vlc | ffplay | mplayer (default: mpv)")
-    ap.add_argument("--ua-file", type=Path, default=UA_FILE,
-                    help=f"Path to user_agents.txt (default: {UA_FILE})")
-    ap.add_argument("--ua", help="Use this User-Agent instead of loading from file")
-    ap.add_argument("--list", action="store_true",
-                    help="List available qualities and exit")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="Print the resolved stream URL and exit")
-    ap.add_argument("--headless", action="store_true",
-                    help="Pull the stream with no GUI (null video/audio output)")
-    ap.add_argument("--detach", action="store_true",
-                    help="Run detached in the background (usually with --headless)")
+    ap.add_argument("--worker", default=DEFAULT_WORKER)
+    ap.add_argument("--channel")
+    ap.add_argument("--quality", default="best")
+    ap.add_argument("--player", default="mpv")
+    ap.add_argument("--ua-file", type=Path, default=UA_FILE)
+    ap.add_argument("--ua")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--detach", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="Only report whether the channel is live, then exit "
+                         "(0 = live, 2 = offline)")
+    ap.add_argument("--wait", type=int, metavar="SECONDS", default=0,
+                    help="If offline, poll every SECONDS until online "
+                         "(0 = don't wait; default)")
     args = ap.parse_args()
 
     # ---- 1. User-Agent ------------------------------------------------
@@ -152,11 +150,38 @@ def main() -> None:
         channel = extract_channel(html)
         print(f"[+] Channel (parsed): {channel}")
 
-    # ---- 3. Resolve streams ------------------------------------------
-    print(f"[+] Resolving streams for twitch.tv/{channel}")
-    streams = resolve_streams(channel, ua)
-    if not streams:
-        sys.exit(f"No streams returned for {channel} (offline or geo-blocked?).")
+    # ---- 3. Resolve streams (with optional wait loop) -----------------
+    attempt = 0
+    while True:
+        attempt += 1
+        print(f"[+] Resolving streams for twitch.tv/{channel} "
+              f"(attempt {attempt})")
+        streams = resolve_streams(channel, ua)
+
+        if streams:
+            break
+
+        # Offline — decide what to do based on flags
+        if args.wait > 0 and not args.check and not args.list and not args.dry_run:
+            print(f"[~] Offline. Retrying in {args.wait}s "
+                  f"(Ctrl+C to stop)...")
+            try:
+                time.sleep(args.wait)
+            except KeyboardInterrupt:
+                print("\n[+] Stopped by user.")
+                return            # exit 0
+            continue
+
+        # No wait requested — clean exit, code 0 (offline is not an error)
+        print(f"[~] {channel} is offline (or geo-blocked). Nothing to play.")
+        if args.check:
+            sys.exit(2)
+        return                    # exit 0
+
+    # Stream is live past this point
+    if args.check:
+        print(f"[+] {channel} is LIVE.")
+        return                    # exit 0
 
     if args.list:
         print("[+] Available qualities:")
@@ -164,14 +189,7 @@ def main() -> None:
             print(f"    - {name}")
         return
 
-    if args.quality in streams:
-        stream = streams[args.quality]
-    elif "best" in streams:
-        print(f"[!] Quality '{args.quality}' unavailable, using 'best'")
-        stream = streams["best"]
-    else:
-        print(f"[!] Quality '{args.quality}' unavailable, using first available")
-        stream = next(iter(streams.values()))
+    stream = pick_quality(streams, args.quality)
 
     if args.dry_run:
         print(stream.url)
@@ -194,19 +212,22 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
-            start_new_session=True,   # survive terminal close (Linux/macOS)
+            start_new_session=True,
         )
         print("[+] Detached in background.")
         print(f"    Stop with: pkill -f '{player}.*{channel}'")
-    else:
-        try:
-            subprocess.run(cmd, check=True)
-        except FileNotFoundError:
-            sys.exit(f"Player '{player}' not found in PATH.")
-        except subprocess.CalledProcessError as e:
-            sys.exit(f"Player exited with code {e.returncode}")
-        except KeyboardInterrupt:
-            print("\n[+] Stopped.")
+        return
+
+    try:
+        subprocess.run(cmd, check=True)
+    except FileNotFoundError:
+        sys.exit(f"Player '{player}' not found in PATH.")
+    except subprocess.CalledProcessError as e:
+        # Player exiting nonzero is common (user quits, stream ends).
+        # Not an error condition for us — treat as normal exit.
+        print(f"[~] Player exited with code {e.returncode}.")
+    except KeyboardInterrupt:
+        print("\n[+] Stopped.")
 
 if __name__ == "__main__":
     main()
