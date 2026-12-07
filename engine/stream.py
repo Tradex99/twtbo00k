@@ -2,14 +2,12 @@
 """
 engine/stream.py
 
-Twitch monitor — pulls the stream embedded on a Cloudflare Worker page
-and keeps it running (reconnects on drops, retries when offline).
+Twitch monitor — spawns N independent workers, each pulling the stream
+with its own User-Agent. One worker failing does not affect the others.
 
 Edit the CONFIG block below. Then just run:
 
     python engine/stream.py
-
-No command-line args needed.
 """
 
 from __future__ import annotations
@@ -18,44 +16,34 @@ from __future__ import annotations
 # CONFIG — edit these
 # =========================================================================
 
-# Fetch the channel from this Worker page. Set to None to use CHANNEL below.
 WORKER_URL   = "https://my-twitch-app.qringgreen.workers.dev"
+CHANNEL      = "sushidog"          # fallback if WORKER_URL is None
 
-# Used only if WORKER_URL is None. Otherwise auto-detected from the page.
-CHANNEL      = "sushidog"
+# ---- Multi-worker settings ---------------------------------------------
 
-# Pull silently with no video/audio window (True) or open a GUI player (False).
+NUM_WORKERS     = 10               # how many parallel pullers
+WORKER_STAGGER  = 5                # seconds between starting each worker
+
+# ---- Per-worker behavior -----------------------------------------------
+
 HEADLESS     = True
-
-# Run in background so the terminal is free (True). HEADLESS must be True.
 DETACH       = False
-
-# Keep retrying forever, even if the player exits or the channel goes offline.
 FOREVER      = True
-
-# Seconds to wait between retries / offline polls.
 RETRY_WAIT   = 15
-
-# Stream quality: "best", "worst", "1080p", "720p", "480p", "audio_only".
 QUALITY      = "best"
-
-# Preferred player. Falls back to vlc → ffplay → mplayer if not installed.
 PLAYER       = "mpv"
-
-# Show the player's own output (helpful when debugging).
 VERBOSE      = False
-
-# Path to user_agents.txt, resolved relative to this file's parent folder.
 UA_FILE      = "../user_agents.txt"
 
 # =========================================================================
-# Everything below is implementation — no need to touch it.
+# Implementation — no need to touch below
 # =========================================================================
 
 import random
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from shutil import which
@@ -67,9 +55,20 @@ try:
 except ImportError:
     sys.exit("Missing dependency: pip install streamlink")
 
-HERE        = Path(__file__).resolve().parent
-UA_PATH     = (HERE / UA_FILE).resolve()
-CHANNEL_RE  = re.compile(r"player\.twitch\.tv/\?channel=([A-Za-z0-9_]{1,25})")
+HERE       = Path(__file__).resolve().parent
+UA_PATH    = (HERE / UA_FILE).resolve()
+CHANNEL_RE = re.compile(r"player\.twitch\.tv/\?channel=([A-Za-z0-9_]{1,25})")
+
+# Shared stop flag — Ctrl+C sets this and every worker exits its loop.
+STOP = threading.Event()
+
+# Thread-safe-ish printing so log lines from different workers don't interleave.
+PRINT_LOCK = threading.Lock()
+
+
+def log(tag: str, msg: str) -> None:
+    with PRINT_LOCK:
+        print(f"[{tag}] {msg}", flush=True)
 
 
 def load_user_agents(path: Path) -> list[str]:
@@ -91,47 +90,31 @@ def load_user_agents(path: Path) -> list[str]:
 
 def fetch_page(url: str, user_agent: str) -> str:
     req = Request(url, headers={"User-Agent": user_agent})
-    try:
-        with urlopen(req, timeout=20) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except HTTPError as e:
-        sys.exit(f"HTTP {e.code} fetching {url}")
-    except URLError as e:
-        sys.exit(f"Network error fetching {url}: {e.reason}")
+    with urlopen(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="replace")
 
 
 def extract_channel(html: str) -> str:
     m = CHANNEL_RE.search(html)
     if not m:
-        sys.exit("Could not find a Twitch channel name in the page HTML.")
+        raise ValueError("channel name not found in HTML")
     return m.group(1)
 
 
 def resolve_streams(channel: str, user_agent: str) -> dict:
     url = f"https://www.twitch.tv/{channel}"
     options = {"http-headers": {"User-Agent": user_agent}}
-    try:
-        return streamlink.streams(url, options=options)
-    except Exception as e:
-        print(f"[!] streamlink error: {e}")
-        return {}
+    return streamlink.streams(url, options=options)
 
 
 def build_player_cmd(player: str, stream_url: str) -> list[str]:
-    """Headless = no window, reconnects on drops, stays alive on EOF."""
     if not HEADLESS:
         return [player, stream_url]
-
     if player == "mpv":
         cmd = [
-            player,
-            "--vo=null",
-            "--ao=null",
-            "--no-terminal",
-            "--keep-open=yes",
-            "--idle=yes",
-            "--cache=yes",
-            "--cache-secs=15",
+            player, "--vo=null", "--ao=null", "--no-terminal",
+            "--keep-open=yes", "--idle=yes",
+            "--cache=yes", "--cache-secs=15",
             "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
         ]
         if not VERBOSE:
@@ -153,57 +136,133 @@ def pick_quality(streams: dict, wanted: str):
     if wanted in streams:
         return streams[wanted]
     if "best" in streams:
-        print(f"[!] Quality '{wanted}' unavailable, using 'best'")
         return streams["best"]
-    print(f"[!] Quality '{wanted}' unavailable, using first available")
     return next(iter(streams.values()))
 
+
+def pick_player() -> str | None:
+    for p in [PLAYER, "mpv", "vlc", "ffplay", "mplayer"]:
+        if which(p):
+            return p
+    return None
+
+
+def sleep_or_stop(seconds: float) -> bool:
+    """Sleep in small slices so STOP can interrupt quickly. Returns True if
+    stop was requested during the sleep."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if STOP.is_set():
+            return True
+        time.sleep(min(0.5, end - time.monotonic()))
+    return STOP.is_set()
+
+
+# ---- One worker ---------------------------------------------------------
+
+def worker(idx: int, channel: str, user_agents: list[str], player: str) -> None:
+    """Runs its own retry loop forever (or until STOP). Never raises out."""
+    tag = f"W{idx:02d}"
+    attempt = 0
+
+    while not STOP.is_set():
+        attempt += 1
+        ua = random.choice(user_agents)
+        log(tag, f"attempt {attempt} | UA: {ua[:60]}...")
+
+        try:
+            streams = resolve_streams(channel, ua)
+        except Exception as e:
+            log(tag, f"resolve failed: {e}")
+            streams = {}
+
+        if STOP.is_set():
+            break
+
+        if not streams:
+            log(tag, f"offline / no streams")
+            if not FOREVER:
+                return
+            if sleep_or_stop(RETRY_WAIT):
+                return
+            continue
+
+        stream = pick_quality(streams, QUALITY)
+        cmd = build_player_cmd(player, stream.url)
+
+        log(tag, f"launching {player}")
+        started = time.monotonic()
+
+        try:
+            # subprocess.run blocks; we can't easily interrupt it.
+            # On Ctrl+C the parent gets SIGINT and will exit main; children
+            # get cleaned up on process teardown in most environments.
+            rc = subprocess.run(cmd).returncode
+        except FileNotFoundError:
+            log(tag, f"player '{player}' missing")
+            return
+        except Exception as e:
+            log(tag, f"player crashed: {e}")
+            rc = -1
+
+        if STOP.is_set():
+            return
+
+        elapsed = time.monotonic() - started
+        log(tag, f"player exited rc={rc} after {elapsed:.1f}s")
+
+        if not FOREVER:
+            return
+
+        if sleep_or_stop(RETRY_WAIT):
+            return
+
+
+# ---- Main ---------------------------------------------------------------
 
 def main() -> None:
     if DETACH and not HEADLESS:
         sys.exit("DETACH requires HEADLESS = True.")
 
-    user_agents = load_user_agents(UA_PATH)
-    ua = random.choice(user_agents)
-    print(f"[+] User-Agent: {ua[:90]}{'...' if len(ua) > 90 else ''}")
+    if NUM_WORKERS < 1:
+        sys.exit("NUM_WORKERS must be >= 1.")
 
+    user_agents = load_user_agents(UA_PATH)
+    log("MAIN", f"loaded {len(user_agents)} user-agents")
+
+    # One-shot resolve to discover the channel (from the Worker page)
     if WORKER_URL:
-        print(f"[+] Fetching {WORKER_URL}")
-        channel = extract_channel(fetch_page(WORKER_URL, ua))
+        log("MAIN", f"fetching {WORKER_URL}")
+        try:
+            channel = extract_channel(
+                fetch_page(WORKER_URL, random.choice(user_agents))
+            )
+        except Exception as e:
+            sys.exit(f"Could not determine channel: {e}")
     else:
         channel = CHANNEL
-    print(f"[+] Channel: {channel}")
+    log("MAIN", f"channel: {channel}")
 
-    attempt = 0
-    while True:
-        attempt += 1
-        print(f"[+] Resolving twitch.tv/{channel} (attempt {attempt})")
-        streams = resolve_streams(channel, ua)
+    player = pick_player()
+    if not player:
+        sys.exit("No video player found. Install mpv, vlc, or ffmpeg/ffplay.")
+    log("MAIN", f"player: {player}")
 
-        if not streams:
-            print(f"[~] {channel} offline / no streams.")
-            if not FOREVER:
-                print("[~] FOREVER = False, exiting cleanly.")
-                return
-            print(f"[~] Waiting {RETRY_WAIT}s before retry...")
+    if DETACH:
+        # Detached mode: launch each worker's mpv directly, no threads.
+        # (Simpler and survives terminal close.)
+        for i in range(1, NUM_WORKERS + 1):
+            ua = random.choice(user_agents)
+            log(f"W{i:02d}", f"detached | UA: {ua[:60]}...")
             try:
-                time.sleep(RETRY_WAIT)
-            except KeyboardInterrupt:
-                print("\n[+] Stopped.")
-                return
-            continue
-
-        stream = pick_quality(streams, QUALITY)
-
-        candidates = [PLAYER, "mpv", "vlc", "ffplay", "mplayer"]
-        player = next((p for p in candidates if which(p)), None)
-        if not player:
-            sys.exit("No video player found. Install mpv, vlc, or ffmpeg/ffplay.")
-
-        cmd = build_player_cmd(player, stream.url)
-
-        if DETACH:
-            print(f"[+] Launching {player} (headless, detached)")
+                streams = resolve_streams(channel, ua)
+            except Exception as e:
+                log(f"W{i:02d}", f"resolve failed: {e}")
+                continue
+            if not streams:
+                log(f"W{i:02d}", "offline, skipping")
+                continue
+            cmd = build_player_cmd(player, pick_quality(streams, QUALITY).url)
             subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
@@ -211,34 +270,41 @@ def main() -> None:
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            print(f"[+] Detached. Stop with: pkill -f '{player}.*{channel}'")
-            return
+            log(f"W{i:02d}", "detached")
+            if i < NUM_WORKERS and sleep_or_stop(WORKER_STAGGER):
+                break
+        log("MAIN", "all workers detached. Stop with: pkill -f 'mpv.*twitch'")
+        return
 
-        mode = "headless" if HEADLESS else "GUI"
-        print(f"[+] Launching {player} ({mode})")
+    # Threaded mode: workers run in-process, Ctrl+C stops all.
+    threads: list[threading.Thread] = []
+    for i in range(1, NUM_WORKERS + 1):
+        t = threading.Thread(
+            target=worker,
+            args=(i, channel, user_agents, player),
+            name=f"worker-{i}",
+            daemon=True,
+        )
+        t.start()
+        threads.append(t)
+        log("MAIN", f"started W{i:02d} ({i}/{NUM_WORKERS})")
+        # Stagger startup so they don't all hit Twitch at once
+        if i < NUM_WORKERS:
+            if sleep_or_stop(WORKER_STAGGER):
+                break
 
-        started = time.monotonic()
-        try:
-            rc = subprocess.run(cmd).returncode
-        except FileNotFoundError:
-            sys.exit(f"Player '{player}' not found in PATH.")
-        except KeyboardInterrupt:
-            print("\n[+] Stopped.")
-            return
-        elapsed = time.monotonic() - started
-        print(f"[~] Player exited rc={rc} after {elapsed:.1f}s.")
+    log("MAIN", f"{len(threads)} workers running. Ctrl+C to stop.")
+    try:
+        while any(t.is_alive() for t in threads):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        log("MAIN", "Ctrl+C — stopping all workers...")
+        STOP.set()
 
-        if not FOREVER:
-            print("[~] FOREVER = False, exiting cleanly.")
-            return
-
-        print(f"[~] Restarting in {RETRY_WAIT}s "
-              f"(attempt {attempt + 1}, Ctrl+C to stop)...")
-        try:
-            time.sleep(RETRY_WAIT)
-        except KeyboardInterrupt:
-            print("\n[+] Stopped.")
-            return
+    # Give threads a moment to notice STOP
+    for t in threads:
+        t.join(timeout=2)
+    log("MAIN", "done.")
 
 
 if __name__ == "__main__":
