@@ -12,6 +12,8 @@ Edit the CONFIG block below. Then just run:
 No command-line args needed.
 """
 
+from __future__ import annotations
+
 # =========================================================================
 # CONFIG — edit these
 # =========================================================================
@@ -29,7 +31,7 @@ HEADLESS     = True
 DETACH       = False
 
 # Keep retrying forever, even if the player exits or the channel goes offline.
-FOREVER      = False
+FOREVER      = True
 
 # Seconds to wait between retries / offline polls.
 RETRY_WAIT   = 15
@@ -49,8 +51,6 @@ UA_FILE      = "../user_agents.txt"
 # =========================================================================
 # Everything below is implementation — no need to touch it.
 # =========================================================================
-
-from __future__ import annotations
 
 import random
 import re
@@ -167,7 +167,6 @@ def main() -> None:
     ua = random.choice(user_agents)
     print(f"[+] User-Agent: {ua[:90]}{'...' if len(ua) > 90 else ''}")
 
-    # Determine channel
     if WORKER_URL:
         print(f"[+] Fetching {WORKER_URL}")
         channel = extract_channel(fetch_page(WORKER_URL, ua))
@@ -196,7 +195,6 @@ def main() -> None:
 
         stream = pick_quality(streams, QUALITY)
 
-        # Pick a player that exists
         candidates = [PLAYER, "mpv", "vlc", "ffplay", "mplayer"]
         player = next((p for p in candidates if which(p)), None)
         if not player:
