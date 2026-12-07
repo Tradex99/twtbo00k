@@ -1,0 +1,7 @@
+name = "my-twitch-app"
+main = "src/index.js"
+compatibility_date = "2026-12-07"
+
+[[kv_namespaces]]
+binding = "TWITCH_KV"
+id = "d4ec09fb217f41be908f1389b5553411"
