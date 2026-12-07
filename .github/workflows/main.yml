@@ -62,7 +62,7 @@ jobs:
           date -u
 
           timeout --signal=TERM --kill-after=60s 358m \
-            python3 -u engine/stream.py --headless
+            python3 -u engine/stream.py
 
           echo "twt monitor finished."
           date -u
