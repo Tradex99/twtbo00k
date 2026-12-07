@@ -29,7 +29,7 @@ HEADLESS     = True
 DETACH       = False
 
 # Keep retrying forever, even if the player exits or the channel goes offline.
-FOREVER      = True
+FOREVER      = False
 
 # Seconds to wait between retries / offline polls.
 RETRY_WAIT   = 15
